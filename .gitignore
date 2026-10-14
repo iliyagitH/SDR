@@ -1,0 +1,10 @@
+/build/
+/myenv/
+/venv/
+__pycache__/
+*.pyc
+*.o
+*.exe
+*.out
+*.pcm
+!recorded_data/**/*.pcm
