@@ -1,12 +1,14 @@
-// Односторонняя передача комплексной синусоиды между двумя ADALM-Pluto по эфиру.
-// Запуск в двух терминалах:
-//   ./pluto_sdr tx [uri]  - передатчик (TX 800 МГц, RX 800 МГц), сохраняет txdata.pcm
-//   ./pluto_sdr rx [uri]  - приёмник   (RX 800 МГц, TX 840 МГц), сохраняет rxdata.pcm
-// Если uri не указан, используются значения TX_URI / RX_URI по умолчанию.
+// Непрерывная передача и приём синусоидального сигнала между двумя ADALM-Pluto по эфиру.
+// Запуск:
+//   ./pluto_sdr tx <uri>   - передатчик (TX 800 МГц, RX 800 МГц), пишет txdata.pcm
+//   ./pluto_sdr rx <uri>   - приёмник   (TX 840 МГц, RX 800 МГц), пишет rxdata.pcm
+// Остановка по Ctrl+C.
 
 #include <SoapySDR/Device.h>
 #include <SoapySDR/Formats.h>
+#include <complex.h>
 #include <math.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,70 +18,49 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-#define TX_URI "usb:1.4.5"
-#define RX_URI "usb:1.5.5"
+#define SAMPLE_RATE  1e6
+#define TONE_FREQ    10e3
+#define AMPLITUDE    2000 // Максимум 12-битного ЦАП: 2047
+#define SAVE_BUFFERS 100
+#define PRINT_EVERY  250
 
-#define SAMPLE_RATE 1e6
-
-// Частотный план: TX платы 1 и RX платы 2 настроены на 800 МГц,
-// неактивный TX второй платы отведён на 840 МГц для исключения самопомехи.
 #define TX_MODE_TX_FREQ 800e6
 #define TX_MODE_RX_FREQ 800e6
 #define RX_MODE_TX_FREQ 840e6
 #define RX_MODE_RX_FREQ 800e6
 
-#define RX_GAIN 30.0
+#define RX_GAIN  30.0
 #define TX_GAIN -40.0
 
-#define TONE_FREQ 10e3
-#define AMPLITUDE 2000 // Максимум 12-битного ЦАП: 2047
+static volatile sig_atomic_t running = 1;
 
-#define FLUSH_BUFFERS   128
-#define TX_ITERATIONS   5000
-#define TX_SAVE_BUFFERS 100
-#define RX_ITERATIONS   100
-
-// Заполнение буфера передачи отсчётами комплексной синусоиды (I = cos, Q = sin).
-// Первые 12 слов int16 (6 комплексных сэмплов) отведены под служебный заголовок.
-static void fill_sine(int16_t *tx_buff, size_t tx_mtu)
+static void on_sigint(int sig)
 {
-    static size_t sample_idx = 0;
-    for (size_t i = 12; i < 2 * tx_mtu; i += 2, sample_idx++)
-    {
-        double phase = 2.0 * M_PI * TONE_FREQ * (double)sample_idx / SAMPLE_RATE;
-        int32_t i_val = (int32_t)(AMPLITUDE * cos(phase));
-        int32_t q_val = (int32_t)(AMPLITUDE * sin(phase));
-        tx_buff[i]     = (int16_t)(i_val * 16); // Выравнивание 12 бит в старшие разряды int16
-        tx_buff[i + 1] = (int16_t)(q_val * 16);
-    }
+    (void)sig;
+    running = 0;
+    signal(SIGINT, SIG_DFL);
 }
 
 int main(int argc, char *argv[])
 {
-    int is_tx = 0;
-    if (argc >= 2 && strcmp(argv[1], "tx") == 0)
-    {
-        is_tx = 1;
-    }
-    else if (argc >= 2 && strcmp(argv[1], "rx") == 0)
-    {
-        is_tx = 0;
-    }
-    else
+    if (argc < 3 || (strcmp(argv[1], "tx") != 0 && strcmp(argv[1], "rx") != 0))
     {
         printf("Использование:\n"
-               "  %s tx [uri]  - передатчик (по умолчанию %s)\n"
-               "  %s rx [uri]  - приёмник (по умолчанию %s)\n",
-               argv[0], TX_URI, argv[0], RX_URI);
+               "  %s tx <uri>  - передатчик\n"
+               "  %s rx <uri>  - приёмник\n"
+               "Пример: %s tx usb:1.7.5\n",
+               argv[0], argv[0], argv[0]);
         return EXIT_FAILURE;
     }
 
-    const char *uri = (argc >= 3) ? argv[2] : (is_tx ? TX_URI : RX_URI);
+    int is_tx = (strcmp(argv[1], "tx") == 0);
+    const char *uri = argv[2];
     double tx_freq = is_tx ? TX_MODE_TX_FREQ : RX_MODE_TX_FREQ;
     double rx_freq = is_tx ? TX_MODE_RX_FREQ : RX_MODE_RX_FREQ;
 
     printf("Режим: %s, устройство: %s, TX %.0f МГц, RX %.0f МГц\n",
            is_tx ? "TX" : "RX", uri, tx_freq / 1e6, rx_freq / 1e6);
+    signal(SIGINT, on_sigint);
 
     SoapySDRKwargs args = {0};
     SoapySDRKwargs_set(&args, "driver", "plutosdr");
@@ -104,6 +85,10 @@ int main(int argc, char *argv[])
         printf("setSampleRate tx fail: %s\n", SoapySDRDevice_lastError());
     if (SoapySDRDevice_setFrequency(sdr, SOAPY_SDR_TX, 0, tx_freq, NULL) != 0)
         printf("setFrequency tx fail: %s\n", SoapySDRDevice_lastError());
+
+    printf("TX frequency: %.0f Гц, RX frequency: %.0f Гц\n",
+           SoapySDRDevice_getFrequency(sdr, SOAPY_SDR_TX, 0),
+           SoapySDRDevice_getFrequency(sdr, SOAPY_SDR_RX, 0));
 
     size_t channels[] = {0};
     size_t channel_count = sizeof(channels) / sizeof(channels[0]);
@@ -149,7 +134,6 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
-    // Фиксированные маркеры заголовка: FFFF FFFF [TS_0..7] FFFF FFFF
     for (size_t i = 0; i < 2; i++)
     {
         tx_buff[i]      = (int16_t)0xffff;
@@ -161,69 +145,85 @@ int main(int argc, char *argv[])
 
     const long timeoutUs = 400000;
 
-    // Сброс начальных буферов приёмника после запуска потока
-    size_t flush_fails = 0;
-    for (size_t buffers_read = 0; buffers_read < FLUSH_BUFFERS;)
+    // Сброс начальных буферов приёмника
+    for (size_t buffers_read = 0; buffers_read < 128 && running;)
     {
         void *buffs[] = {rx_buffer};
         int flags = 0;
         long long timeNs = 0;
         int sr = SoapySDRDevice_readStream(sdr, rxStream, buffs, rx_mtu, &flags, &timeNs, timeoutUs);
         if (sr < 0)
-        {
-            if (++flush_fails >= 20)
-            {
-                printf("Ошибка чтения при сбросе буферов (%d). Проверьте URI устройства.\n", sr);
-                break;
-            }
             continue;
-        }
         buffers_read++;
     }
 
     const char *out_name = is_tx ? "txdata.pcm" : "rxdata.pcm";
     FILE *file = fopen(out_name, "wb");
     if (file == NULL)
-        printf("Не удалось открыть файл %s для записи\n", out_name);
+        printf("Не удалось открыть %s для записи\n", out_name);
 
-    size_t iteration_count = is_tx ? TX_ITERATIONS : RX_ITERATIONS;
-    size_t fails = 0;
-    size_t sent = 0;
-    size_t total_rx = 0;
     long long last_time = 0;
+    size_t sample_idx = 0;
+    int peak = 0;
+    double complex rot = 0.0 + 0.0 * I;
 
-    printf(is_tx ? "TX: передача тона %.0f Гц...\n" : "RX: приём отсчётов...\n", TONE_FREQ);
+    printf("Потоковый обмен запущен (Ctrl+C для остановки)...\n");
 
-    for (size_t it = 0; it < iteration_count; it++)
+    for (size_t buffers_read = 0; running; buffers_read++)
     {
         void *rx_buffs[] = {rx_buffer};
         int flags = 0;
         long long timeNs = 0;
         int sr = SoapySDRDevice_readStream(sdr, rxStream, rx_buffs, rx_mtu, &flags, &timeNs, timeoutUs);
         if (sr < 0)
-        {
-            printf("readStream error: %d\n", sr);
-            if (++fails >= 10)
-            {
-                printf("Превышено число ошибок чтения, остановка.\n");
-                break;
-            }
             continue;
-        }
 
         if (!is_tx)
         {
             if (file != NULL)
+            {
                 fwrite(rx_buffer, 2 * sizeof(int16_t), (size_t)sr, file);
-            total_rx += (size_t)sr;
-            if (it % 10 == 0)
-                printf("Buffer %zu | Samples: %d | Time: %lld | Diff: %lld\n",
-                       it, sr, timeNs, timeNs - last_time);
+                if (buffers_read + 1 == SAVE_BUFFERS)
+                {
+                    fclose(file);
+                    file = NULL;
+                    printf("Файл %s записан (%d буферов)\n", out_name, SAVE_BUFFERS);
+                }
+            }
+
+            for (int i = 0; i < 2 * sr; i++)
+            {
+                int val = abs(rx_buffer[i]);
+                if (val > peak)
+                    peak = val;
+            }
+
+            // Оценка частоты тона по среднему повороту фазы между соседними отсчётами
+            for (int i = 1; i < sr; i++)
+            {
+                double complex cur  = (double)rx_buffer[2 * i]       + (double)rx_buffer[2 * i + 1] * I;
+                double complex prev = (double)rx_buffer[2 * (i - 1)] + (double)rx_buffer[2 * (i - 1) + 1] * I;
+                rot += cur * conj(prev);
+            }
+
+            if (buffers_read % PRINT_EVERY == 0)
+            {
+                double f_khz = (cabs(rot) > 1e-12) ? (carg(rot) * SAMPLE_RATE / (2.0 * M_PI) / 1e3) : 0.0;
+                printf("Buffer %zu | Samples: %d | Пик: %4d / 2047 | Тон: %+.2f кГц%s\n",
+                       buffers_read, sr, peak, f_khz,
+                       peak < 100 ? " (низкий уровень сигнала)" : "");
+                peak = 0;
+                rot = 0.0 + 0.0 * I;
+            }
             last_time = timeNs;
             continue;
         }
 
-        // Планируем передачу буфера на 4 мс вперёд относительно текущей метки времени RX
+        if (buffers_read % PRINT_EVERY == 0)
+            printf("Buffer %zu | Samples: %d | Flags: %d | Time: %lld | Diff: %lld\n",
+                   buffers_read, sr, flags, timeNs, timeNs - last_time);
+        last_time = timeNs;
+
         long long tx_time = timeNs + 4000000LL;
         for (size_t i = 0; i < 8; i++)
         {
@@ -231,14 +231,27 @@ int main(int argc, char *argv[])
             tx_buff[2 + i] = (int16_t)((int32_t)ts_byte * 16);
         }
 
-        fill_sine(tx_buff, tx_mtu);
+        for (size_t i = 12; i < 2 * tx_mtu; i += 2, sample_idx++)
+        {
+            double phase = 2.0 * M_PI * TONE_FREQ * (double)sample_idx / SAMPLE_RATE;
+            int32_t i_val = (int32_t)(AMPLITUDE * cos(phase));
+            int32_t q_val = (int32_t)(AMPLITUDE * sin(phase));
+            tx_buff[i]     = (int16_t)(i_val * 16);
+            tx_buff[i + 1] = (int16_t)(q_val * 16);
+        }
 
-        if (file != NULL && it < TX_SAVE_BUFFERS)
+        if (file != NULL)
         {
             for (size_t i = 12; i < 2 * tx_mtu; i++)
             {
                 int16_t v = (int16_t)(tx_buff[i] / 16);
                 fwrite(&v, sizeof(int16_t), 1, file);
+            }
+            if (buffers_read + 1 == SAVE_BUFFERS)
+            {
+                fclose(file);
+                file = NULL;
+                printf("Файл %s записан (%d буферов)\n", out_name, SAVE_BUFFERS);
             }
         }
 
@@ -248,21 +261,12 @@ int main(int argc, char *argv[])
             sdr, txStream, tx_buffs, tx_mtu, &tx_flags, tx_time, timeoutUs);
         if (st < 0 || (size_t)st != tx_mtu)
             printf("TX Failed: %d\n", st);
-        else
-            sent++;
-
-        if (it % 500 == 0)
-            printf("TX: буфер %zu, время платы %lld\n", it, timeNs);
     }
 
     if (file != NULL)
         fclose(file);
 
-    if (is_tx)
-        printf("TX: отправлено буферов: %zu\n", sent);
-    else
-        printf("RX: записано сэмплов в %s: %zu\n", out_name, total_rx);
-
+    printf("\nОстановка потока...\n");
     SoapySDRDevice_deactivateStream(sdr, rxStream, 0, 0);
     SoapySDRDevice_deactivateStream(sdr, txStream, 0, 0);
     SoapySDRDevice_closeStream(sdr, rxStream);
