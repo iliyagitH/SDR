@@ -1,8 +1,8 @@
-// Непрерывная передача и приём синусоидального сигнала между двумя ADALM-Pluto по эфиру.
-// Запуск:
-//   ./pluto_sdr tx <uri>   - передатчик (TX 800 МГц, RX 800 МГц), пишет txdata.pcm
-//   ./pluto_sdr rx <uri>   - приёмник   (TX 840 МГц, RX 800 МГц), пишет rxdata.pcm
-// Остановка по Ctrl+C.
+// Полнодуплексная одновременная передача и приём тональных сигналов между двумя ADALM-Pluto.
+// Аргумент задаёт частотный план и частоту тона платы:
+//   ./pluto_sdr tx <uri>  -> TX 800 МГц (тон 10 кГц), RX 840 МГц (ожидается ~20 кГц)
+//   ./pluto_sdr rx <uri>  -> TX 840 МГц (тон 20 кГц), RX 800 МГц (ожидается ~10 кГц)
+// Запись ведётся непрерывно до Ctrl+C в файлы <режим>_sent.pcm и <режим>_recv.pcm.
 
 #include <SoapySDR/Device.h>
 #include <SoapySDR/Formats.h>
@@ -18,16 +18,17 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-#define SAMPLE_RATE  1e6
-#define TONE_FREQ    10e3
-#define AMPLITUDE    2000 // Максимум 12-битного ЦАП: 2047
-#define SAVE_BUFFERS 100
-#define PRINT_EVERY  250
+#define SAMPLE_RATE 1e6
+#define AMPLITUDE   2000 // Максимум 12-битного ЦАП: 2047
+#define PRINT_EVERY 250
 
 #define TX_MODE_TX_FREQ 800e6
-#define TX_MODE_RX_FREQ 800e6
+#define TX_MODE_RX_FREQ 840e6
+#define TX_MODE_TONE    10e3
+
 #define RX_MODE_TX_FREQ 840e6
 #define RX_MODE_RX_FREQ 800e6
+#define RX_MODE_TONE    20e3
 
 #define RX_GAIN  30.0
 #define TX_GAIN -40.0
@@ -46,20 +47,24 @@ int main(int argc, char *argv[])
     if (argc < 3 || (strcmp(argv[1], "tx") != 0 && strcmp(argv[1], "rx") != 0))
     {
         printf("Использование:\n"
-               "  %s tx <uri>  - передатчик\n"
-               "  %s rx <uri>  - приёмник\n"
-               "Пример: %s tx usb:1.7.5\n",
-               argv[0], argv[0], argv[0]);
+               "  %s tx <uri>  - TX 800 МГц (10 кГц) / RX 840 МГц\n"
+               "  %s rx <uri>  - TX 840 МГц (20 кГц) / RX 800 МГц\n",
+               argv[0], argv[0]);
         return EXIT_FAILURE;
     }
 
     int is_tx = (strcmp(argv[1], "tx") == 0);
+    const char *mode = argv[1];
     const char *uri = argv[2];
-    double tx_freq = is_tx ? TX_MODE_TX_FREQ : RX_MODE_TX_FREQ;
-    double rx_freq = is_tx ? TX_MODE_RX_FREQ : RX_MODE_RX_FREQ;
 
-    printf("Режим: %s, устройство: %s, TX %.0f МГц, RX %.0f МГц\n",
-           is_tx ? "TX" : "RX", uri, tx_freq / 1e6, rx_freq / 1e6);
+    double tx_freq   = is_tx ? TX_MODE_TX_FREQ : RX_MODE_TX_FREQ;
+    double rx_freq   = is_tx ? TX_MODE_RX_FREQ : RX_MODE_RX_FREQ;
+    double my_tone   = is_tx ? TX_MODE_TONE    : RX_MODE_TONE;
+    double peer_tone = is_tx ? RX_MODE_TONE    : TX_MODE_TONE;
+
+    printf("Режим: %s, устройство: %s\n", mode, uri);
+    printf("TX %.0f МГц (тон %.0f кГц), RX %.0f МГц (ожидаем %.0f кГц)\n",
+           tx_freq / 1e6, my_tone / 1e3, rx_freq / 1e6, peer_tone / 1e3);
     signal(SIGINT, on_sigint);
 
     SoapySDRKwargs args = {0};
@@ -85,10 +90,6 @@ int main(int argc, char *argv[])
         printf("setSampleRate tx fail: %s\n", SoapySDRDevice_lastError());
     if (SoapySDRDevice_setFrequency(sdr, SOAPY_SDR_TX, 0, tx_freq, NULL) != 0)
         printf("setFrequency tx fail: %s\n", SoapySDRDevice_lastError());
-
-    printf("TX frequency: %.0f Гц, RX frequency: %.0f Гц\n",
-           SoapySDRDevice_getFrequency(sdr, SOAPY_SDR_TX, 0),
-           SoapySDRDevice_getFrequency(sdr, SOAPY_SDR_RX, 0));
 
     size_t channels[] = {0};
     size_t channel_count = sizeof(channels) / sizeof(channels[0]);
@@ -121,13 +122,15 @@ int main(int argc, char *argv[])
     size_t tx_mtu = SoapySDRDevice_getStreamMTU(sdr, txStream);
     printf("MTU - TX: %zu, RX: %zu\n", tx_mtu, rx_mtu);
 
-    int16_t *tx_buff = (int16_t *)malloc(2 * tx_mtu * sizeof(int16_t));
+    int16_t *tx_buff   = (int16_t *)malloc(2 * tx_mtu * sizeof(int16_t));
     int16_t *rx_buffer = (int16_t *)malloc(2 * rx_mtu * sizeof(int16_t));
-    if (tx_buff == NULL || rx_buffer == NULL)
+    int16_t *sent_buff = (int16_t *)malloc(2 * tx_mtu * sizeof(int16_t));
+    if (tx_buff == NULL || rx_buffer == NULL || sent_buff == NULL)
     {
         printf("Ошибка выделения памяти под буферы\n");
         free(tx_buff);
         free(rx_buffer);
+        free(sent_buff);
         SoapySDRDevice_closeStream(sdr, rxStream);
         SoapySDRDevice_closeStream(sdr, txStream);
         SoapySDRDevice_unmake(sdr);
@@ -145,7 +148,6 @@ int main(int argc, char *argv[])
 
     const long timeoutUs = 400000;
 
-    // Сброс начальных буферов приёмника
     for (size_t buffers_read = 0; buffers_read < 128 && running;)
     {
         void *buffs[] = {rx_buffer};
@@ -157,71 +159,59 @@ int main(int argc, char *argv[])
         buffers_read++;
     }
 
-    const char *out_name = is_tx ? "txdata.pcm" : "rxdata.pcm";
-    FILE *file = fopen(out_name, "wb");
-    if (file == NULL)
-        printf("Не удалось открыть %s для записи\n", out_name);
+    char sent_name[64];
+    char recv_name[64];
+    snprintf(sent_name, sizeof(sent_name), "%s_sent.pcm", mode);
+    snprintf(recv_name, sizeof(recv_name), "%s_recv.pcm", mode);
+
+    FILE *sent_file = fopen(sent_name, "wb");
+    FILE *recv_file = fopen(recv_name, "wb");
+    if (sent_file == NULL || recv_file == NULL)
+        printf("Предупреждение: не удалось открыть файлы %s / %s\n", sent_name, recv_name);
 
     long long last_time = 0;
     size_t sample_idx = 0;
     int peak = 0;
     double complex rot = 0.0 + 0.0 * I;
 
-    printf("Потоковый обмен запущен (Ctrl+C для остановки)...\n");
+    printf("Полнодуплексный обмен запущен (Ctrl+C для остановки)...\n");
 
     for (size_t buffers_read = 0; running; buffers_read++)
     {
         void *rx_buffs[] = {rx_buffer};
         int flags = 0;
         long long timeNs = 0;
+
         int sr = SoapySDRDevice_readStream(sdr, rxStream, rx_buffs, rx_mtu, &flags, &timeNs, timeoutUs);
         if (sr < 0)
             continue;
 
-        if (!is_tx)
+        if (recv_file != NULL)
+            fwrite(rx_buffer, 2 * sizeof(int16_t), (size_t)sr, recv_file);
+
+        for (int i = 0; i < 2 * sr; i++)
         {
-            if (file != NULL)
-            {
-                fwrite(rx_buffer, 2 * sizeof(int16_t), (size_t)sr, file);
-                if (buffers_read + 1 == SAVE_BUFFERS)
-                {
-                    fclose(file);
-                    file = NULL;
-                    printf("Файл %s записан (%d буферов)\n", out_name, SAVE_BUFFERS);
-                }
-            }
+            int val = abs(rx_buffer[i]);
+            if (val > peak)
+                peak = val;
+        }
 
-            for (int i = 0; i < 2 * sr; i++)
-            {
-                int val = abs(rx_buffer[i]);
-                if (val > peak)
-                    peak = val;
-            }
-
-            // Оценка частоты тона по среднему повороту фазы между соседними отсчётами
-            for (int i = 1; i < sr; i++)
-            {
-                double complex cur  = (double)rx_buffer[2 * i]       + (double)rx_buffer[2 * i + 1] * I;
-                double complex prev = (double)rx_buffer[2 * (i - 1)] + (double)rx_buffer[2 * (i - 1) + 1] * I;
-                rot += cur * conj(prev);
-            }
-
-            if (buffers_read % PRINT_EVERY == 0)
-            {
-                double f_khz = (cabs(rot) > 1e-12) ? (carg(rot) * SAMPLE_RATE / (2.0 * M_PI) / 1e3) : 0.0;
-                printf("Buffer %zu | Samples: %d | Пик: %4d / 2047 | Тон: %+.2f кГц%s\n",
-                       buffers_read, sr, peak, f_khz,
-                       peak < 100 ? " (низкий уровень сигнала)" : "");
-                peak = 0;
-                rot = 0.0 + 0.0 * I;
-            }
-            last_time = timeNs;
-            continue;
+        for (int i = 1; i < sr; i++)
+        {
+            double complex cur  = (double)rx_buffer[2 * i]       + (double)rx_buffer[2 * i + 1] * I;
+            double complex prev = (double)rx_buffer[2 * (i - 1)] + (double)rx_buffer[2 * (i - 1) + 1] * I;
+            rot += cur * conj(prev);
         }
 
         if (buffers_read % PRINT_EVERY == 0)
-            printf("Buffer %zu | Samples: %d | Flags: %d | Time: %lld | Diff: %lld\n",
-                   buffers_read, sr, flags, timeNs, timeNs - last_time);
+        {
+            double f_khz = (cabs(rot) > 1e-12) ? (carg(rot) * SAMPLE_RATE / (2.0 * M_PI) / 1e3) : 0.0;
+            printf("Buffer %zu | TimeDiff: %lld | RX пик: %4d / 2047 | Тон: %+.2f кГц (ждём ~%.0f кГц)%s\n",
+                   buffers_read, timeNs - last_time, peak, f_khz, peer_tone / 1e3,
+                   peak < 100 ? " - низкий уровень сигнала" : "");
+            peak = 0;
+            rot = 0.0 + 0.0 * I;
+        }
         last_time = timeNs;
 
         long long tx_time = timeNs + 4000000LL;
@@ -233,26 +223,19 @@ int main(int argc, char *argv[])
 
         for (size_t i = 12; i < 2 * tx_mtu; i += 2, sample_idx++)
         {
-            double phase = 2.0 * M_PI * TONE_FREQ * (double)sample_idx / SAMPLE_RATE;
+            double phase = 2.0 * M_PI * my_tone * (double)sample_idx / SAMPLE_RATE;
             int32_t i_val = (int32_t)(AMPLITUDE * cos(phase));
             int32_t q_val = (int32_t)(AMPLITUDE * sin(phase));
             tx_buff[i]     = (int16_t)(i_val * 16);
             tx_buff[i + 1] = (int16_t)(q_val * 16);
         }
 
-        if (file != NULL)
+        if (sent_file != NULL)
         {
+            size_t cnt = 0;
             for (size_t i = 12; i < 2 * tx_mtu; i++)
-            {
-                int16_t v = (int16_t)(tx_buff[i] / 16);
-                fwrite(&v, sizeof(int16_t), 1, file);
-            }
-            if (buffers_read + 1 == SAVE_BUFFERS)
-            {
-                fclose(file);
-                file = NULL;
-                printf("Файл %s записан (%d буферов)\n", out_name, SAVE_BUFFERS);
-            }
+                sent_buff[cnt++] = (int16_t)(tx_buff[i] / 16);
+            fwrite(sent_buff, sizeof(int16_t), cnt, sent_file);
         }
 
         const void *tx_buffs[] = {tx_buff};
@@ -263,10 +246,11 @@ int main(int argc, char *argv[])
             printf("TX Failed: %d\n", st);
     }
 
-    if (file != NULL)
-        fclose(file);
+    if (sent_file != NULL) fclose(sent_file);
+    if (recv_file != NULL) fclose(recv_file);
 
-    printf("\nОстановка потока...\n");
+    printf("\nОстановка... Записаны файлы %s и %s\n", sent_name, recv_name);
+
     SoapySDRDevice_deactivateStream(sdr, rxStream, 0, 0);
     SoapySDRDevice_deactivateStream(sdr, txStream, 0, 0);
     SoapySDRDevice_closeStream(sdr, rxStream);
@@ -275,6 +259,7 @@ int main(int argc, char *argv[])
 
     free(tx_buff);
     free(rx_buffer);
+    free(sent_buff);
 
     return EXIT_SUCCESS;
 }
