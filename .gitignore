@@ -1,4 +1,5 @@
 /build/
+/received/
 /myenv/
 /venv/
 __pycache__/
@@ -6,5 +7,6 @@ __pycache__/
 *.o
 *.exe
 *.out
+imgui.ini
 *.pcm
 !recorded_data/**/*.pcm

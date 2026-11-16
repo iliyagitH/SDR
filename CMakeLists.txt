@@ -1,14 +1,45 @@
 cmake_minimum_required(VERSION 3.16)
-project(PlutoSDR C)
+project(PlutoSDR LANGUAGES C CXX)
 
-set(CMAKE_C_STANDARD 11)
-set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
 endif()
 
-find_package(SoapySDR REQUIRED)
+set(GLFW_BUILD_DOCS OFF CACHE BOOL "" FORCE)
+set(GLFW_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(GLFW_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+add_subdirectory(third_party/glfw)
 
-add_executable(pluto_sdr src/main.c)
-target_link_libraries(pluto_sdr PRIVATE SoapySDR m)
+find_package(SoapySDR REQUIRED)
+find_package(OpenGL REQUIRED)
+
+add_executable(pluto_sdr
+    src/main.cpp
+    third_party/imgui/imgui.cpp
+    third_party/imgui/imgui_draw.cpp
+    third_party/imgui/imgui_tables.cpp
+    third_party/imgui/imgui_widgets.cpp
+    third_party/imgui/backends/imgui_impl_glfw.cpp
+    third_party/imgui/backends/imgui_impl_opengl3.cpp
+    third_party/implot/implot.cpp
+    third_party/implot/implot_items.cpp
+)
+
+target_include_directories(pluto_sdr PRIVATE
+    src
+    third_party/imgui
+    third_party/imgui/backends
+    third_party/implot
+    third_party/glfw/include
+)
+
+target_link_libraries(pluto_sdr PRIVATE
+    ${SoapySDR_LIBRARIES}
+    glfw
+    OpenGL::GL
+    m
+    ${CMAKE_DL_LIBS}
+)
