@@ -18,6 +18,11 @@ find_package(OpenGL REQUIRED)
 
 add_executable(pluto_sdr
     src/main.cpp
+    src/app_state.cpp
+    src/dsp.cpp
+    src/pcm_player.cpp
+    src/sdr_worker.cpp
+    src/gui.cpp
     third_party/imgui/imgui.cpp
     third_party/imgui/imgui_draw.cpp
     third_party/imgui/imgui_tables.cpp
