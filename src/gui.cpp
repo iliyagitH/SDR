@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <GLFW/glfw3.h>
 
 namespace {
 
@@ -761,13 +762,56 @@ void render_gui_frame(GuiContext &ctx, SharedState &state)
     ImGui::Separator();
     ImGui::Spacing();
     ImGui::TextColored(ImVec4(0.0f, 0.82f, 0.95f, 1.0f), "ПРИНЯТЫЕ ДАННЫЕ (END2END)");
-    ImGui::Text("Принято пакетов: %d", state.rx_packet_count.load());
+    ImGui::Text("Принято пакетов: %d  |  Ошибок CRC: %d",
+                state.rx_packet_count.load(), state.rx_crc_errors.load());
+
+    int c_done  = state.rx_chunks_done.load();
+    int c_total = state.rx_chunks_total.load();
+    if (c_total > 1)
+    {
+        float frac = (float)c_done / (float)c_total;
+        char prog_buf[64];
+        std::snprintf(prog_buf, sizeof(prog_buf), "Чанки: %d / %d (%.0f%%)", c_done, c_total, frac * 100.0f);
+        ImGui::ProgressBar(frac, ImVec2(-1, 0), prog_buf);
+    }
     {
         std::lock_guard<std::mutex> lock(state.rx_data_mutex);
         if (!state.rx_decoded_text.empty())
             ImGui::TextWrapped("Текст: %s", state.rx_decoded_text.c_str());
         if (!state.rx_decoded_file_info.empty())
             ImGui::TextWrapped("%s", state.rx_decoded_file_info.c_str());
+        if (!state.rx_decoded_file_preview.empty())
+            ImGui::TextWrapped("%s", state.rx_decoded_file_preview.c_str());
+
+        if (state.rx_image_gen != ctx.rx_tex_gen && !state.rx_image_rgba.empty() &&
+            state.rx_image_w > 0 && state.rx_image_h > 0)
+        {
+            if (ctx.rx_tex_id == 0)
+                glGenTextures(1, &ctx.rx_tex_id);
+            glBindTexture(GL_TEXTURE_2D, ctx.rx_tex_id);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, state.rx_image_w, state.rx_image_h, 0,
+                         GL_RGBA, GL_UNSIGNED_BYTE, state.rx_image_rgba.data());
+            glBindTexture(GL_TEXTURE_2D, 0);
+            ctx.rx_tex_w = state.rx_image_w;
+            ctx.rx_tex_h = state.rx_image_h;
+            ctx.rx_tex_gen = state.rx_image_gen;
+        }
+    }
+    if (ctx.rx_tex_id != 0 && ctx.rx_tex_w > 0 && ctx.rx_tex_h > 0)
+    {
+        float max_w = ImGui::GetContentRegionAvail().x;
+        float scale = std::min(1.0f, max_w / (float)ctx.rx_tex_w);
+        float disp_w = (float)ctx.rx_tex_w * scale;
+        float disp_h = (float)ctx.rx_tex_h * scale;
+        if (disp_h > 260.0f)
+        {
+            disp_w *= (260.0f / disp_h);
+            disp_h = 260.0f;
+        }
+        ImGui::Spacing();
+        ImGui::Image((ImTextureID)(intptr_t)ctx.rx_tex_id, ImVec2(disp_w, disp_h));
     }
     ImGui::EndChild();
 

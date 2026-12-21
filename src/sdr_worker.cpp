@@ -81,11 +81,8 @@ void fill_tx_buffer(const SharedState &state,
                     std::vector<int16_t> &tx_buff,
                     size_t tx_mtu,
                     long long tx_time,
-                    const std::vector<int16_t> &tx_signal,
-                    size_t msg_len,
-                    int cur_sps,
-                    int cur_gap,
-                    size_t &sig_pos)
+                    const std::vector<std::vector<int16_t>> &tx_chunks,
+                    size_t &chunk_cursor)
 {
     for (size_t i = 0; i < 8; i++)
     {
@@ -93,32 +90,27 @@ void fill_tx_buffer(const SharedState &state,
         tx_buff[2 + i] = tx_time_byte << 4;
     }
 
-    size_t payload = tx_mtu - 6;
-    size_t sig_len = tx_signal.size() / 2;
-    bool one_per_buffer = (msg_len + (size_t)cur_gap * cur_sps <= payload);
     bool tx_on = state.tx_enabled.load();
+    const std::vector<int16_t> *cur_chunk = nullptr;
+    size_t chunk_samples = 0;
+
+    if (tx_on && !tx_chunks.empty())
+    {
+        chunk_cursor %= tx_chunks.size();
+        cur_chunk = &tx_chunks[chunk_cursor];
+        chunk_samples = cur_chunk->size() / 2;
+        chunk_cursor = (chunk_cursor + 1) % tx_chunks.size();
+    }
 
     for (size_t i = 12, j = 0; i < 2 * tx_mtu; i += 2, j++)
     {
         int16_t v_i = 0;
         int16_t v_q = 0;
 
-        if (tx_on && sig_len > 0)
+        if (cur_chunk && j < chunk_samples)
         {
-            if (one_per_buffer)
-            {
-                if (j < msg_len)
-                {
-                    v_i = tx_signal[2 * j];
-                    v_q = tx_signal[2 * j + 1];
-                }
-            }
-            else
-            {
-                v_i = tx_signal[2 * sig_pos];
-                v_q = tx_signal[2 * sig_pos + 1];
-                sig_pos = (sig_pos + 1) % sig_len;
-            }
+            v_i = (*cur_chunk)[2 * j];
+            v_q = (*cur_chunk)[2 * j + 1];
         }
 
         tx_buff[i]     = (int16_t)(v_i * 16);
@@ -222,11 +214,13 @@ void run_pluto_session(SharedState &state)
     FILE *recv_file = nullptr;
     bool was_recording = false;
 
-    std::vector<int16_t> tx_signal;
-    size_t msg_len = 0;
-    size_t sig_pos = 0;
+    std::vector<std::vector<int16_t>> tx_chunks;
+    size_t chunk_cursor = 0;
     int cur_sps = state.sps.load();
-    int cur_gap = state.gap_symbols.load();
+    size_t guard_samples = std::min<size_t>(320, tx_mtu / 5);
+    size_t max_chunk_samples = (tx_mtu > guard_samples + 64)
+                                   ? std::min<size_t>(tx_mtu - 6 - guard_samples, 3600)
+                                   : 1600;
 
     int peak = 0;
     Complex rot(0.0, 0.0);
@@ -244,20 +238,26 @@ void run_pluto_session(SharedState &state)
                 file_copy = state.tx_file_path;
             }
             cur_sps = state.sps.load();
-            cur_gap = state.gap_symbols.load();
             int ptype = state.tx_payload_type.load();
             if (ptype == 0)
             {
-                tx_signal = build_tx_signal(msg_copy, state.use_qpsk.load(), cur_sps, cur_gap,
-                                            state.amplitude.load(), state.preamble_mode.load(), msg_len);
+                std::vector<uint8_t> text_bytes(msg_copy.begin(), msg_copy.end());
+                tx_chunks = build_tx_chunks(PacketType::Text, "", text_bytes, state.use_qpsk.load(),
+                                            cur_sps, state.amplitude.load(), state.preamble_mode.load(),
+                                            max_chunk_samples);
             }
             else
             {
                 PacketType pt = (ptype == 2) ? PacketType::Image : PacketType::File;
-                tx_signal = build_tx_from_file(pt, file_copy, state.use_qpsk.load(), cur_sps, cur_gap,
-                                               state.amplitude.load(), state.preamble_mode.load(), msg_len);
+                tx_chunks = build_tx_chunks_from_file(pt, file_copy, state.use_qpsk.load(), cur_sps,
+                                                      state.amplitude.load(), state.preamble_mode.load(),
+                                                      max_chunk_samples);
+                if (tx_chunks.empty())
+                    set_status(state, "Ошибка чтения файла для TX: " + file_copy);
+                else
+                    set_status(state, "TX файл: " + file_copy + " (" + std::to_string(tx_chunks.size()) + " чанков)");
             }
-            sig_pos = 0;
+            chunk_cursor = 0;
         }
 
         update_pcm_recording(state, mode, was_recording, sent_file, recv_file);
@@ -274,8 +274,7 @@ void run_pluto_session(SharedState &state)
 
         estimate_peak_and_cfo(rx_buffer.data(), (size_t)sr, peak, rot);
 
-        if (buffers_read % 2 == 0)
-            process_symbol_sync(state, rx_buffer.data(), (size_t)sr, cur_sps, false);
+        process_symbol_sync(state, rx_buffer.data(), (size_t)sr, cur_sps, false, (buffers_read % 4 == 0));
 
         if (buffers_read % 50 == 0)
         {
@@ -285,20 +284,28 @@ void run_pluto_session(SharedState &state)
             rot = Complex(0.0, 0.0);
         }
 
-        long long tx_time = timeNs + (4 * 1000 * 1000);
-        fill_tx_buffer(state, tx_buff, tx_mtu, tx_time, tx_signal, msg_len, cur_sps, cur_gap, sig_pos);
+        // Если rx_mtu больше tx_mtu (например 32768 против 4096 в режиме IIO),
+        // отправляем столько TX-буферов, сколько помещается во время принятого RX-блока, без простоев передатчика
+        size_t tx_blocks = (tx_mtu > 0 && (size_t)sr > tx_mtu) ? ((size_t)sr / tx_mtu) : 1;
+        long long block_ns = (long long)((double)tx_mtu / SAMPLE_RATE * 1e9);
 
-        if (sent_file)
+        for (size_t tb = 0; tb < tx_blocks; tb++)
         {
-            size_t cnt = 0;
-            for (size_t i = 12; i < 2 * tx_mtu; i++)
-                sent_buff[cnt++] = tx_buff[i] / 16;
-            std::fwrite(sent_buff.data(), sizeof(int16_t), cnt, sent_file);
-        }
+            long long tx_time = timeNs + (4 * 1000 * 1000) + (long long)tb * block_ns;
+            fill_tx_buffer(state, tx_buff, tx_mtu, tx_time, tx_chunks, chunk_cursor);
 
-        void *tx_buffs[] = {tx_buff.data()};
-        flags = SOAPY_SDR_HAS_TIME;
-        SoapySDRDevice_writeStream(sdr, txStream, (const void *const *)tx_buffs, tx_mtu, &flags, tx_time, timeoutUs);
+            if (sent_file)
+            {
+                size_t cnt = 0;
+                for (size_t i = 12; i < 2 * tx_mtu; i++)
+                    sent_buff[cnt++] = tx_buff[i] / 16;
+                std::fwrite(sent_buff.data(), sizeof(int16_t), cnt, sent_file);
+            }
+
+            void *tx_buffs[] = {tx_buff.data()};
+            flags = SOAPY_SDR_HAS_TIME;
+            SoapySDRDevice_writeStream(sdr, txStream, (const void *const *)tx_buffs, tx_mtu, &flags, tx_time, timeoutUs);
+        }
     }
 
     if (sent_file) std::fclose(sent_file);

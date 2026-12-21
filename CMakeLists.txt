@@ -15,6 +15,8 @@ add_subdirectory(third_party/glfw)
 
 find_package(SoapySDR REQUIRED)
 find_package(OpenGL REQUIRED)
+find_package(PNG QUIET)
+find_package(JPEG QUIET)
 
 add_executable(pluto_sdr
     src/main.cpp
@@ -33,6 +35,8 @@ add_executable(pluto_sdr
     third_party/implot/implot_items.cpp
 )
 
+set_source_files_properties(src/dsp.cpp src/sdr_worker.cpp PROPERTIES COMPILE_OPTIONS "-O2")
+
 target_include_directories(pluto_sdr PRIVATE
     src
     third_party/imgui
@@ -48,3 +52,15 @@ target_link_libraries(pluto_sdr PRIVATE
     m
     ${CMAKE_DL_LIBS}
 )
+
+if(PNG_FOUND)
+    target_compile_definitions(pluto_sdr PRIVATE HAS_LIBPNG=1)
+    target_include_directories(pluto_sdr PRIVATE ${PNG_INCLUDE_DIRS})
+    target_link_libraries(pluto_sdr PRIVATE ${PNG_LIBRARIES})
+endif()
+
+if(JPEG_FOUND)
+    target_compile_definitions(pluto_sdr PRIVATE HAS_LIBJPEG=1)
+    target_include_directories(pluto_sdr PRIVATE ${JPEG_INCLUDE_DIRS})
+    target_link_libraries(pluto_sdr PRIVATE ${JPEG_LIBRARIES})
+endif()

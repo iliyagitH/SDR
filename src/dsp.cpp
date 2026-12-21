@@ -8,6 +8,14 @@
 #include <filesystem>
 #include <fstream>
 
+#ifdef HAS_LIBPNG
+#include <png.h>
+#endif
+
+#ifdef HAS_LIBJPEG
+#include <jpeglib.h>
+#endif
+
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
@@ -52,30 +60,47 @@ std::vector<uint8_t> bits_to_bytes(const std::vector<int> &bits, size_t num_byte
     return out;
 }
 
-std::vector<uint8_t> build_frame_bytes(PacketType type,
-                                       const std::string &name,
-                                       const std::vector<uint8_t> &payload)
+std::vector<uint8_t> pack_transfer_stream(const std::string &name,
+                                          const std::vector<uint8_t> &payload,
+                                          uint8_t &transfer_id_out)
 {
     std::string base_name = name.empty() ? "" : std::filesystem::path(name).filename().string();
     if (base_name.size() > 255)
         base_name.resize(255);
 
     uint32_t plen = (uint32_t)payload.size();
+    std::vector<uint8_t> stream;
+    stream.reserve(1 + base_name.size() + 4 + payload.size());
+    stream.push_back((uint8_t)base_name.size());
+    stream.insert(stream.end(), base_name.begin(), base_name.end());
+    stream.push_back((uint8_t)(plen & 0xFF));
+    stream.push_back((uint8_t)((plen >> 8) & 0xFF));
+    stream.push_back((uint8_t)((plen >> 16) & 0xFF));
+    stream.push_back((uint8_t)((plen >> 24) & 0xFF));
+    stream.insert(stream.end(), payload.begin(), payload.end());
+
+    uint16_t h = crc16_ccitt(stream.data(), stream.size());
+    transfer_id_out = (uint8_t)(((h ^ (h >> 6)) & 0x3E) | 0x01); // 6 бит (ненулевой хеш)
+    return stream;
+}
+
+std::vector<uint8_t> build_chunk_frame(PacketType type,
+                                       uint8_t transfer_id,
+                                       uint16_t chunk_idx,
+                                       uint16_t total_chunks,
+                                       const uint8_t *data,
+                                       uint8_t chunk_len)
+{
     std::vector<uint8_t> frame;
-    frame.reserve(8 + base_name.size() + payload.size() + 2);
-
-    frame.push_back('S');
-    frame.push_back('D');
-    frame.push_back((uint8_t)type);
-    frame.push_back((uint8_t)base_name.size());
-    frame.insert(frame.end(), base_name.begin(), base_name.end());
-
-    frame.push_back((uint8_t)(plen & 0xFF));
-    frame.push_back((uint8_t)((plen >> 8) & 0xFF));
-    frame.push_back((uint8_t)((plen >> 16) & 0xFF));
-    frame.push_back((uint8_t)((plen >> 24) & 0xFF));
-
-    frame.insert(frame.end(), payload.begin(), payload.end());
+    frame.reserve(9 + chunk_len);
+    frame.push_back(0xA5);
+    frame.push_back((uint8_t)(((transfer_id & 0x3F) << 2) | ((uint8_t)type & 0x03)));
+    frame.push_back((uint8_t)(chunk_idx & 0xFF));
+    frame.push_back((uint8_t)((chunk_idx >> 8) & 0xFF));
+    frame.push_back((uint8_t)(total_chunks & 0xFF));
+    frame.push_back((uint8_t)((total_chunks >> 8) & 0xFF));
+    frame.push_back(chunk_len);
+    frame.insert(frame.end(), data, data + chunk_len);
 
     uint16_t crc = crc16_ccitt(frame.data(), frame.size());
     frame.push_back((uint8_t)(crc & 0xFF));
@@ -83,28 +108,133 @@ std::vector<uint8_t> build_frame_bytes(PacketType type,
     return frame;
 }
 
-void demodulate_symbols(const std::vector<Complex> &syms,
-                        size_t start,
-                        size_t count,
-                        Complex phase_fix,
-                        int use_qpsk,
-                        std::vector<int> &bits_out)
+std::string expand_user_path(const std::string &p)
 {
-    bits_out.clear();
-    bits_out.reserve(count * (use_qpsk ? 2 : 1));
-    for (size_t i = 0; i < count; i++)
+    if (!p.empty() && p[0] == '~' && (p.size() == 1 || p[1] == '/'))
     {
-        Complex s = syms[start + i] * phase_fix;
-        if (use_qpsk)
-        {
-            bits_out.push_back(s.real() >= 0.0 ? 1 : 0);
-            bits_out.push_back(s.imag() >= 0.0 ? 1 : 0);
-        }
-        else
-        {
-            bits_out.push_back(s.real() >= 0.0 ? 1 : 0);
-        }
+        const char *home = std::getenv("HOME");
+        if (home)
+            return std::string(home) + p.substr(1);
     }
+    return p;
+}
+
+bool decode_image_rgba(const std::vector<uint8_t> &bytes,
+                       std::vector<uint8_t> &rgba_out,
+                       int &w_out,
+                       int &h_out)
+{
+    rgba_out.clear();
+    w_out = 0;
+    h_out = 0;
+
+#ifdef HAS_LIBPNG
+    if (bytes.size() >= 8 && png_sig_cmp(bytes.data(), 0, 8) == 0)
+    {
+        png_structp png_ptr = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+        if (!png_ptr)
+            return false;
+        png_infop info_ptr = png_create_info_struct(png_ptr);
+        if (!info_ptr)
+        {
+            png_destroy_read_struct(&png_ptr, nullptr, nullptr);
+            return false;
+        }
+        if (setjmp(png_jmpbuf(png_ptr)))
+        {
+            png_destroy_read_struct(&png_ptr, &info_ptr, nullptr);
+            return false;
+        }
+
+        struct MemReader {
+            const uint8_t *data;
+            size_t size;
+            size_t offset;
+        } reader{bytes.data(), bytes.size(), 0};
+
+        png_set_read_fn(png_ptr, &reader, [](png_structp p, png_bytep out, size_t len) {
+            auto *r = static_cast<MemReader *>(png_get_io_ptr(p));
+            if (r->offset + len > r->size)
+                png_error(p, "EOF");
+            std::memcpy(out, r->data + r->offset, len);
+            r->offset += len;
+        });
+
+        png_read_info(png_ptr, info_ptr);
+        png_uint_32 w = png_get_image_width(png_ptr, info_ptr);
+        png_uint_32 h = png_get_image_height(png_ptr, info_ptr);
+        png_byte color_type = png_get_color_type(png_ptr, info_ptr);
+        png_byte bit_depth = png_get_bit_depth(png_ptr, info_ptr);
+
+        if (bit_depth == 16)
+            png_set_strip_16(png_ptr);
+        if (color_type == PNG_COLOR_TYPE_PALETTE)
+            png_set_palette_to_rgb(png_ptr);
+        if (color_type == PNG_COLOR_TYPE_GRAY && bit_depth < 8)
+            png_set_expand_gray_1_2_4_to_8(png_ptr);
+        if (png_get_valid(png_ptr, info_ptr, PNG_INFO_tRNS))
+            png_set_tRNS_to_alpha(png_ptr);
+        if (color_type == PNG_COLOR_TYPE_RGB || color_type == PNG_COLOR_TYPE_GRAY || color_type == PNG_COLOR_TYPE_PALETTE)
+            png_set_filler(png_ptr, 0xFF, PNG_FILLER_AFTER);
+        if (color_type == PNG_COLOR_TYPE_GRAY || color_type == PNG_COLOR_TYPE_GRAY_ALPHA)
+            png_set_gray_to_rgb(png_ptr);
+
+        png_read_update_info(png_ptr, info_ptr);
+        rgba_out.resize((size_t)w * (size_t)h * 4);
+        std::vector<png_bytep> rows(h);
+        for (png_uint_32 y = 0; y < h; y++)
+            rows[y] = rgba_out.data() + (size_t)y * (size_t)w * 4;
+
+        png_read_image(png_ptr, rows.data());
+        png_destroy_read_struct(&png_ptr, &info_ptr, nullptr);
+        w_out = (int)w;
+        h_out = (int)h;
+        return (w > 0 && h > 0);
+    }
+#endif
+
+#ifdef HAS_LIBJPEG
+    if (bytes.size() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF)
+    {
+        struct jpeg_decompress_struct cinfo;
+        struct jpeg_error_mgr jerr;
+        cinfo.err = jpeg_std_error(&jerr);
+        jpeg_create_decompress(&cinfo);
+        jpeg_mem_src(&cinfo, bytes.data(), (unsigned long)bytes.size());
+        if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK)
+        {
+            jpeg_destroy_decompress(&cinfo);
+            return false;
+        }
+        cinfo.out_color_space = JCS_RGB;
+        jpeg_start_decompress(&cinfo);
+        int w = (int)cinfo.output_width;
+        int h = (int)cinfo.output_height;
+        rgba_out.resize((size_t)w * (size_t)h * 4);
+        std::vector<uint8_t> row((size_t)w * 3);
+        while (cinfo.output_scanline < cinfo.output_height)
+        {
+            uint8_t *rp = row.data();
+            int y = (int)cinfo.output_scanline;
+            jpeg_read_scanlines(&cinfo, &rp, 1);
+            for (int x = 0; x < w; x++)
+            {
+                size_t dst = ((size_t)y * (size_t)w + (size_t)x) * 4;
+                rgba_out[dst + 0] = row[(size_t)x * 3 + 0];
+                rgba_out[dst + 1] = row[(size_t)x * 3 + 1];
+                rgba_out[dst + 2] = row[(size_t)x * 3 + 2];
+                rgba_out[dst + 3] = 255;
+            }
+        }
+        jpeg_finish_decompress(&cinfo);
+        jpeg_destroy_decompress(&cinfo);
+        w_out = w;
+        h_out = h;
+        return (w > 0 && h > 0);
+    }
+#endif
+
+    return false;
 }
 
 void save_received_file(SharedState &state,
@@ -130,153 +260,374 @@ void save_received_file(SharedState &state,
     {
         ofs.write(reinterpret_cast<const char *>(payload.data()), (std::streamsize)payload.size());
         ofs.close();
+
+        std::vector<uint8_t> rgba;
+        int img_w = 0, img_h = 0;
+        bool is_img = decode_image_rgba(payload, rgba, img_w, img_h);
+
+        std::string preview;
+        if (!is_img && !payload.empty())
+        {
+            size_t n = std::min<size_t>(payload.size(), 400);
+            bool printable = true;
+            for (size_t i = 0; i < n; i++)
+            {
+                uint8_t c = payload[i];
+                if (c < 9 || (c > 13 && c < 32))
+                {
+                    printable = false;
+                    break;
+                }
+            }
+            if (printable)
+                preview.assign(payload.begin(), payload.begin() + n);
+        }
+
         std::lock_guard<std::mutex> lock(state.rx_data_mutex);
         state.rx_decoded_file_info = (type == PacketType::Image ? "[Изображение] " : "[Файл] ") +
                                      out_path.string() + " (" + std::to_string(payload.size()) + " байт)";
+        state.rx_decoded_file_preview = std::move(preview);
+        if (is_img)
+        {
+            state.rx_image_rgba = std::move(rgba);
+            state.rx_image_w = img_w;
+            state.rx_image_h = img_h;
+            state.rx_image_gen++;
+        }
     }
 }
 
-void decode_rx_packets(SharedState &state,
-                       const std::vector<Complex> &new_syms,
-                       int use_qpsk)
+void on_valid_chunk_received(SharedState &state,
+                             PacketType ptype,
+                             uint8_t transfer_id,
+                             uint16_t chunk_idx,
+                             uint16_t total_chunks,
+                             const uint8_t *chunk_data,
+                             size_t chunk_len)
 {
-    if (new_syms.empty())
+    if (total_chunks == 0 || chunk_idx >= total_chunks)
         return;
 
-    state.rx_sym_buf.insert(state.rx_sym_buf.end(), new_syms.begin(), new_syms.end());
-    if (state.rx_sym_buf.size() > 10000000)
+    if (!state.rx_has_active_transfer ||
+        state.rx_active_transfer_id != transfer_id ||
+        state.rx_active_type != (uint8_t)ptype ||
+        state.rx_chunk_slots.size() != total_chunks)
     {
-        size_t excess = state.rx_sym_buf.size() - 10000000;
-        state.rx_sym_buf.erase(state.rx_sym_buf.begin(), state.rx_sym_buf.begin() + excess);
+        state.rx_has_active_transfer = true;
+        state.rx_active_transfer_id = transfer_id;
+        state.rx_active_type = (uint8_t)ptype;
+        state.rx_transfer_complete = false;
+        state.rx_chunk_slots.assign(total_chunks, {});
+        state.rx_chunk_got.assign(total_chunks, 0);
+        state.rx_chunks_done = 0;
+        state.rx_chunks_total = (int)total_chunks;
     }
 
-    int copies = (state.preamble_mode.load() == 0) ? 2 : 1;
-    size_t pre_syms = BARKER13.size() * (size_t)copies;
-    const size_t min_header_bytes = 8;
-    const size_t syms_per_byte = use_qpsk ? 4 : 8;
-
-    size_t pos = 0;
-    while (pos + pre_syms + min_header_bytes * syms_per_byte <= state.rx_sym_buf.size())
+    if (!state.rx_chunk_got[chunk_idx])
     {
-        Complex corr(0.0, 0.0);
-        double energy = 0.0;
-        for (size_t k = 0; k < pre_syms; k++)
-        {
-            double b = (double)BARKER13[k % BARKER13.size()];
-            Complex s = state.rx_sym_buf[pos + k];
-            corr += s * b;
-            energy += std::norm(s);
-        }
+        state.rx_chunk_got[chunk_idx] = 1;
+        state.rx_chunk_slots[chunk_idx].assign(chunk_data, chunk_data + chunk_len);
+        int done = ++state.rx_chunks_done;
 
-        double denom = std::sqrt(energy * (double)pre_syms) + 1e-9;
-        double score = std::abs(corr) / denom;
-        if (score < 0.72)
+        if (done == (int)total_chunks && !state.rx_transfer_complete)
         {
-            pos++;
-            continue;
-        }
+            state.rx_transfer_complete = true;
+            std::vector<uint8_t> full_stream;
+            for (const auto &slot : state.rx_chunk_slots)
+                full_stream.insert(full_stream.end(), slot.begin(), slot.end());
 
-        // Разрешаем неоднозначность фазы (0/180° для BPSK, 0/90/180/270° для QPSK)
-        Complex phase_fix(1.0, 0.0);
+            if (full_stream.size() < 5)
+                return;
+
+            size_t name_len = full_stream[0];
+            if (full_stream.size() < 1 + name_len + 4)
+                return;
+
+            std::string pkt_name(full_stream.begin() + 1, full_stream.begin() + 1 + name_len);
+            size_t loff = 1 + name_len;
+            uint32_t plen = (uint32_t)full_stream[loff] |
+                            ((uint32_t)full_stream[loff + 1] << 8) |
+                            ((uint32_t)full_stream[loff + 2] << 16) |
+                            ((uint32_t)full_stream[loff + 3] << 24);
+
+            if (full_stream.size() < loff + 4 + (size_t)plen)
+                return;
+
+            std::vector<uint8_t> payload(full_stream.begin() + loff + 4,
+                                         full_stream.begin() + loff + 4 + (size_t)plen);
+
+            state.rx_packet_count++;
+            if (ptype == PacketType::Text)
+            {
+                std::lock_guard<std::mutex> lock(state.rx_data_mutex);
+                state.rx_decoded_text.assign(payload.begin(), payload.end());
+            }
+            else
+            {
+                save_received_file(state, ptype, pkt_name, payload);
+            }
+        }
+    }
+}
+
+void demodulate_window_syms(const std::vector<Complex> &mf,
+                            size_t pos0,
+                            int sps,
+                            size_t start_sym,
+                            size_t sym_count,
+                            double phi0,
+                            double dphi,
+                            int use_qpsk,
+                            std::vector<int> &bits_out)
+{
+    bits_out.clear();
+    bits_out.reserve(sym_count * (use_qpsk ? 2 : 1));
+    double track_phi = 0.0;
+
+    for (size_t k = 0; k < sym_count; k++)
+    {
+        size_t idx = pos0 + (size_t)(sps - 1) + (start_sym + k) * (size_t)sps;
+        double total_phi = phi0 + dphi * (double)(idx - pos0) + track_phi;
+        Complex s = mf[idx] * std::exp(Complex(0.0, -total_phi));
+
+        double re = s.real();
+        double im = s.imag();
+        double mag = std::abs(s);
+
         if (use_qpsk)
         {
-            const Complex candidates[4] = {
-                Complex(1.0, 0.0), Complex(0.0, -1.0), Complex(-1.0, 0.0), Complex(0.0, 1.0)
-            };
-            double best_re = -1e18;
-            for (const auto &c : candidates)
+            bits_out.push_back(re >= 0.0 ? 1 : 0);
+            bits_out.push_back(im >= 0.0 ? 1 : 0);
+            if (mag > 1e-6)
             {
-                double r = (corr * c).real();
-                if (r > best_re)
-                {
-                    best_re = r;
-                    phase_fix = c;
-                }
+                Complex ideal(re >= 0.0 ? 0.70710678 : -0.70710678,
+                              im >= 0.0 ? 0.70710678 : -0.70710678);
+                double err = std::arg(s * std::conj(ideal));
+                track_phi += 0.06 * err;
             }
         }
         else
         {
-            if (corr.real() < 0.0)
-                phase_fix = Complex(-1.0, 0.0);
+            bits_out.push_back(re >= 0.0 ? 1 : 0);
+            if (mag > 1e-6)
+            {
+                Complex ideal(re >= 0.0 ? 1.0 : -1.0, 0.0);
+                double err = std::arg(s * std::conj(ideal));
+                track_phi += 0.06 * err;
+            }
         }
+    }
+}
 
-        size_t data_start = pos + pre_syms;
-        std::vector<int> hdr_bits;
-        demodulate_symbols(state.rx_sym_buf, data_start, min_header_bytes * syms_per_byte,
-                           phase_fix, use_qpsk, hdr_bits);
-        std::vector<uint8_t> hdr_prefix = bits_to_bytes(hdr_bits, 4);
+std::vector<double> build_barker_pattern(int sps, int copies);
 
-        if (hdr_prefix[0] != 'S' || hdr_prefix[1] != 'D' || hdr_prefix[2] > 2)
+void decode_chunks_from_window(SharedState &state,
+                               const std::vector<Complex> &rx,
+                               int sps,
+                               int use_qpsk)
+{
+    if (rx.empty() || sps < 2)
+        return;
+
+    std::vector<Complex> window;
+    window.reserve(state.rx_prev_window.size() + rx.size());
+    window.insert(window.end(), state.rx_prev_window.begin(), state.rx_prev_window.end());
+    window.insert(window.end(), rx.begin(), rx.end());
+
+    const size_t keep_overlap = 4200;
+    if (window.size() > keep_overlap)
+        state.rx_prev_window.assign(window.end() - keep_overlap, window.end());
+    else
+        state.rx_prev_window = window;
+
+    std::vector<Complex> mf;
+    {
+        size_t n_samples = window.size();
+        mf.assign(n_samples, Complex(0.0, 0.0));
+        Complex acc(0.0, 0.0);
+        for (size_t n = 0; n < n_samples; n++)
         {
-            pos++;
-            continue;
+            acc += window[n];
+            if (n >= (size_t)sps)
+                acc -= window[n - (size_t)sps];
+            mf[n] = acc / (double)sps;
         }
-
-        PacketType ptype = (PacketType)hdr_prefix[2];
-        size_t name_len = hdr_prefix[3];
-        size_t hdr_total_bytes = 8 + name_len;
-
-        if (data_start + hdr_total_bytes * syms_per_byte > state.rx_sym_buf.size())
-            break; // Ждём следующий буфер
-
-        std::vector<int> full_hdr_bits;
-        demodulate_symbols(state.rx_sym_buf, data_start, hdr_total_bytes * syms_per_byte,
-                           phase_fix, use_qpsk, full_hdr_bits);
-        std::vector<uint8_t> full_hdr = bits_to_bytes(full_hdr_bits, hdr_total_bytes);
-
-        size_t len_off = 4 + name_len;
-        uint32_t payload_len = (uint32_t)full_hdr[len_off] |
-                               ((uint32_t)full_hdr[len_off + 1] << 8) |
-                               ((uint32_t)full_hdr[len_off + 2] << 16) |
-                               ((uint32_t)full_hdr[len_off + 3] << 24);
-
-        if (payload_len > 1024u * 1024u)
-        {
-            pos++;
-            continue;
-        }
-
-        size_t total_bytes = hdr_total_bytes + (size_t)payload_len + 2;
-        size_t total_syms = total_bytes * syms_per_byte;
-        if (data_start + total_syms > state.rx_sym_buf.size())
-            break; // Пакет продолжается в следующем буфере
-
-        std::vector<int> pkt_bits;
-        demodulate_symbols(state.rx_sym_buf, data_start, total_syms, phase_fix, use_qpsk, pkt_bits);
-        std::vector<uint8_t> pkt_bytes = bits_to_bytes(pkt_bits, total_bytes);
-
-        uint16_t rx_crc = (uint16_t)pkt_bytes[total_bytes - 2] |
-                          ((uint16_t)pkt_bytes[total_bytes - 1] << 8);
-        uint16_t calc_crc = crc16_ccitt(pkt_bytes.data(), total_bytes - 2);
-
-        if (rx_crc != calc_crc)
-        {
-            pos++;
-            continue;
-        }
-
-        std::string pkt_name(pkt_bytes.begin() + 4, pkt_bytes.begin() + 4 + name_len);
-        std::vector<uint8_t> payload(pkt_bytes.begin() + hdr_total_bytes,
-                                     pkt_bytes.begin() + hdr_total_bytes + payload_len);
-
-        state.rx_packet_count++;
-        if (ptype == PacketType::Text)
-        {
-            std::lock_guard<std::mutex> lock(state.rx_data_mutex);
-            state.rx_decoded_text.assign(payload.begin(), payload.end());
-        }
-        else
-        {
-            save_received_file(state, ptype, pkt_name, payload);
-        }
-
-        pos = data_start + total_syms;
     }
 
-    if (pos > 0)
+    int copies = (state.preamble_mode.load() == 0) ? 2 : 1;
+    size_t pre_syms = BARKER13.size() * (size_t)copies;
+    size_t pat_len = pre_syms * (size_t)sps;
+    size_t syms_per_byte = use_qpsk ? 4 : 8;
+    size_t min_total_syms = pre_syms + 9 * syms_per_byte;
+    size_t min_samples = (size_t)(sps - 1) + (min_total_syms - 1) * (size_t)sps + 1;
+
+    if (mf.size() < min_samples)
+        return;
+
+    std::vector<double> pat = build_barker_pattern(sps, copies);
+    std::vector<double> diff_w(pre_syms, 0.0);
+    for (size_t m = 1; m < pre_syms; m++)
+        diff_w[m] = (double)(BARKER13[m % BARKER13.size()] * BARKER13[(m - 1) % BARKER13.size()]);
+
+    auto eval_preamble_score = [&](size_t idx, Complex &dsum_out) -> double {
+        dsum_out = Complex(0.0, 0.0);
+        double d_norm_sum = 0.0;
+        double e_sum = 0.0;
+        size_t base = idx + (size_t)(sps - 1);
+        Complex prev_s = mf[base];
+        e_sum += std::norm(prev_s);
+        for (size_t m = 1; m < pre_syms; m++)
+        {
+            Complex cur_s = mf[base + m * (size_t)sps];
+            e_sum += std::norm(cur_s);
+            Complex d = cur_s * std::conj(prev_s);
+            dsum_out += d * diff_w[m];
+            d_norm_sum += std::norm(d);
+            prev_s = cur_s;
+        }
+        if (e_sum < 1e-3)
+            return 0.0;
+        double denom = std::sqrt(d_norm_sum * (double)(pre_syms - 1)) + 1e-9;
+        return std::abs(dsum_out) / denom;
+    };
+
+    size_t search_limit = mf.size() - min_samples;
+    for (size_t i = 0; i <= search_limit; i++)
     {
-        state.rx_sym_buf.erase(state.rx_sym_buf.begin(),
-                               state.rx_sym_buf.begin() + std::min(pos, state.rx_sym_buf.size()));
+        Complex dsum;
+        double score = eval_preamble_score(i, dsum);
+        if (score < 0.56)
+            continue;
+
+        // Находим локальный максимум корреляции в окрестности одного символа
+        size_t best_i = i;
+        double best_sc = score;
+        Complex best_dsum = dsum;
+        size_t look_ahead = std::min(search_limit, i + (size_t)sps);
+        for (size_t j = i + 1; j <= look_ahead; j++)
+        {
+            Complex ds;
+            double sc = eval_preamble_score(j, ds);
+            if (sc > best_sc)
+            {
+                best_sc = sc;
+                best_i = j;
+                best_dsum = ds;
+            }
+        }
+
+        // Шаг 1: Грубая оценка CFO с шагом 1 отсчёт (диапазон до +-500 кГц без заворота)
+        double dphi = 0.0;
+        if (best_i + pat_len <= mf.size())
+        {
+            Complex step1(0.0, 0.0);
+            for (size_t k = (size_t)sps; k < pat_len; k++)
+                step1 += mf[best_i + k] * std::conj(mf[best_i + k - 1]) * (pat[k] * pat[k - 1]);
+            if (std::abs(step1) > 1e-9)
+                dphi = std::arg(step1);
+        }
+
+        // Шаг 2: Уточнение по символьным пикам преамбулы (шаг sps, +-50 кГц вокруг грубой оценки)
+        {
+            Complex sym_fine(0.0, 0.0);
+            size_t base = best_i + (size_t)(sps - 1);
+            Complex prev_c = mf[base] * std::exp(Complex(0.0, -dphi * (double)(sps - 1)));
+            for (size_t m = 1; m < pre_syms; m++)
+            {
+                size_t off = (size_t)(sps - 1) + m * (size_t)sps;
+                Complex cur_c = mf[best_i + off] * std::exp(Complex(0.0, -dphi * (double)off));
+                sym_fine += (cur_c * std::conj(prev_c)) * diff_w[m];
+                prev_c = cur_c;
+            }
+            if (std::abs(sym_fine) > 1e-9)
+                dphi += std::arg(sym_fine) / (double)sps;
+        }
+
+        // Шаг 3: Точное уточнение между двумя копиями Баркера-13 (шаг 13*sps)
+        if (copies == 2)
+        {
+            Complex fine(0.0, 0.0);
+            size_t lag = BARKER13.size() * (size_t)sps;
+            for (size_t m = 0; m < BARKER13.size(); m++)
+            {
+                size_t idx1 = best_i + (size_t)(sps - 1) + m * (size_t)sps;
+                size_t idx2 = idx1 + lag;
+                Complex c1 = mf[idx1] * std::exp(Complex(0.0, -dphi * (double)(idx1 - best_i)));
+                Complex c2 = mf[idx2] * std::exp(Complex(0.0, -dphi * (double)(idx2 - best_i)));
+                fine += c2 * std::conj(c1);
+            }
+            if (std::abs(fine) > 1e-9)
+                dphi += std::arg(fine) / (double)lag;
+        }
+
+        bool decoded_ok = false;
+        size_t consumed_end = best_i + (size_t)sps;
+        const int offsets[3] = {0, -1, 1};
+
+        for (int dt : offsets)
+        {
+            long long cand = (long long)best_i + dt;
+            if (cand < 0)
+                continue;
+            size_t pos0 = (size_t)cand;
+            if (pos0 > search_limit)
+                continue;
+
+            Complex ph_corr(0.0, 0.0);
+            for (size_t m = 0; m < pre_syms; m++)
+            {
+                size_t idx = pos0 + (size_t)(sps - 1) + m * (size_t)sps;
+                Complex s = mf[idx] * std::exp(Complex(0.0, -dphi * (double)(idx - pos0)));
+                ph_corr += s * (double)BARKER13[m % BARKER13.size()];
+            }
+            double phi0 = std::arg(ph_corr);
+
+            std::vector<int> hdr_bits;
+            demodulate_window_syms(mf, pos0, sps, pre_syms, 7 * syms_per_byte, phi0, dphi, use_qpsk, hdr_bits);
+            std::vector<uint8_t> hdr = bits_to_bytes(hdr_bits, 7);
+
+            if (hdr[0] != 0xA5)
+                continue;
+
+            uint8_t ptype = hdr[1] & 0x03;
+            uint8_t transfer_id = (hdr[1] >> 2) & 0x3F;
+            uint16_t chunk_idx = (uint16_t)hdr[2] | ((uint16_t)hdr[3] << 8);
+            uint16_t total_chunks = (uint16_t)hdr[4] | ((uint16_t)hdr[5] << 8);
+            uint8_t chunk_len = hdr[6];
+
+            if (ptype > 2 || total_chunks == 0 || chunk_idx >= total_chunks || chunk_len == 0 || chunk_len > 240)
+                continue;
+
+            size_t total_bytes = 7 + (size_t)chunk_len + 2;
+            size_t total_syms = pre_syms + total_bytes * syms_per_byte;
+            size_t last_idx = pos0 + (size_t)(sps - 1) + (total_syms - 1) * (size_t)sps;
+            if (last_idx >= mf.size())
+                continue; // Полный чанк попадёт в следующее скользящее окно
+
+            std::vector<int> pkt_bits;
+            demodulate_window_syms(mf, pos0, sps, pre_syms, total_bytes * syms_per_byte, phi0, dphi, use_qpsk, pkt_bits);
+            std::vector<uint8_t> pkt = bits_to_bytes(pkt_bits, total_bytes);
+
+            uint16_t rx_crc = (uint16_t)pkt[total_bytes - 2] | ((uint16_t)pkt[total_bytes - 1] << 8);
+            uint16_t calc_crc = crc16_ccitt(pkt.data(), total_bytes - 2);
+            if (rx_crc != calc_crc)
+            {
+                if (dt == 0)
+                    state.rx_crc_errors++;
+                continue;
+            }
+
+            on_valid_chunk_received(state, (PacketType)ptype, transfer_id, chunk_idx, total_chunks,
+                                    pkt.data() + 7, chunk_len);
+            decoded_ok = true;
+            consumed_end = last_idx;
+            break;
+        }
+
+        if (decoded_ok)
+            i = consumed_end;
+        else
+            i = best_i + (size_t)(sps / 2);
     }
 }
 
@@ -478,12 +829,12 @@ void run_barker_cfo_sync(SharedState &state,
     bool found_preamble = false;
     std::vector<double> pat;
 
-    if (N >= pat_len && state.rx_sym_buf.size() <= 100)
+    if (N >= pat_len)
     {
         pat = build_barker_pattern(sps, copies);
         double score = 0.0;
         pre_idx = find_barker_preamble(filt, pat, sps, score);
-        found_preamble = (score > 0.75 && pre_idx + pat_len <= N);
+        found_preamble = (score > 0.45 && pre_idx + pat_len <= N);
     }
 
     if (should_sync && found_preamble)
@@ -802,6 +1153,95 @@ void update_constellation_and_plots(SharedState &state,
 
 } // namespace
 
+std::vector<std::vector<int16_t>> build_tx_chunks(PacketType type,
+                                                  const std::string &name,
+                                                  const std::vector<uint8_t> &payload,
+                                                  int use_qpsk,
+                                                  int sps,
+                                                  int amplitude,
+                                                  int preamble_mode,
+                                                  size_t max_chunk_samples)
+{
+    std::vector<std::vector<int16_t>> chunks;
+    if ((payload.empty() && name.empty()) || sps < 2)
+        return chunks;
+
+    uint8_t transfer_id = 1;
+    std::vector<uint8_t> stream = pack_transfer_stream(name, payload, transfer_id);
+
+    int copies = (preamble_mode == 0) ? 2 : 1;
+    size_t pre_syms = BARKER13.size() * (size_t)copies;
+    size_t syms_per_byte = use_qpsk ? 4 : 8;
+    const size_t overhead_bytes = 9;
+
+    size_t avail_syms = (max_chunk_samples > (size_t)(3 * sps))
+                            ? ((max_chunk_samples - (size_t)(2 * sps)) / (size_t)sps)
+                            : (pre_syms + (overhead_bytes + 4) * syms_per_byte);
+    size_t avail_data_syms = (avail_syms > pre_syms + (overhead_bytes + 4) * syms_per_byte)
+                                 ? (avail_syms - pre_syms)
+                                 : ((overhead_bytes + 4) * syms_per_byte);
+    size_t max_frame_bytes = avail_data_syms / syms_per_byte;
+    size_t max_chunk_data = std::clamp<size_t>(
+        max_frame_bytes > overhead_bytes ? (max_frame_bytes - overhead_bytes) : 4, 4, 240);
+
+    size_t total_chunks_sz = (stream.size() + max_chunk_data - 1) / max_chunk_data;
+    if (total_chunks_sz == 0 || total_chunks_sz > 65535)
+        return chunks;
+
+    uint16_t total_chunks = (uint16_t)total_chunks_sz;
+    chunks.reserve(total_chunks);
+    std::vector<double> h(sps, 1.0);
+
+    for (uint16_t c = 0; c < total_chunks; c++)
+    {
+        size_t off = (size_t)c * max_chunk_data;
+        uint8_t clen = (uint8_t)std::min(max_chunk_data, stream.size() - off);
+
+        std::vector<uint8_t> frame = build_chunk_frame(type, transfer_id, c, total_chunks, stream.data() + off, clen);
+        std::vector<int> bits;
+        bytes_to_bits(frame, bits);
+
+        std::vector<Complex> symbols;
+        append_barker_preamble(symbols, copies);
+        if (use_qpsk)
+            modulate_qpsk(bits, symbols);
+        else
+            modulate_bpsk(bits, symbols);
+
+        std::vector<Complex> up;
+        upsample(symbols, sps, up);
+
+        std::vector<Complex> y;
+        convolve(up, h, y);
+
+        std::vector<int16_t> sig(2 * y.size(), 0);
+        for (size_t i = 0; i < y.size(); i++)
+        {
+            sig[2 * i]     = (int16_t)(amplitude * y[i].real());
+            sig[2 * i + 1] = (int16_t)(amplitude * y[i].imag());
+        }
+        chunks.push_back(std::move(sig));
+    }
+
+    return chunks;
+}
+
+std::vector<std::vector<int16_t>> build_tx_chunks_from_file(PacketType type,
+                                                            const std::string &file_path,
+                                                            int use_qpsk,
+                                                            int sps,
+                                                            int amplitude,
+                                                            int preamble_mode,
+                                                            size_t max_chunk_samples)
+{
+    std::string expanded = expand_user_path(file_path);
+    std::ifstream ifs(expanded, std::ios::binary);
+    if (!ifs)
+        return {};
+    std::vector<uint8_t> data((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    return build_tx_chunks(type, expanded, data, use_qpsk, sps, amplitude, preamble_mode, max_chunk_samples);
+}
+
 std::vector<int16_t> build_tx_packet(PacketType type,
                                      const std::string &name,
                                      const std::vector<uint8_t> &payload,
@@ -812,49 +1252,22 @@ std::vector<int16_t> build_tx_packet(PacketType type,
                                      int preamble_mode,
                                      size_t &msg_len_out)
 {
-    if (payload.empty() && name.empty())
+    auto chunks = build_tx_chunks(type, name, payload, use_qpsk, sps, amplitude, preamble_mode, 1880);
+    if (chunks.empty())
     {
         msg_len_out = 0;
         return std::vector<int16_t>(2 * sps, 0);
     }
 
-    std::vector<uint8_t> frame = build_frame_bytes(type, name, payload);
-    std::vector<int> bits;
-    bytes_to_bits(frame, bits);
-
-    std::vector<Complex> symbols;
-    int copies = (preamble_mode == 0) ? 2 : 1;
-    append_barker_preamble(symbols, copies);
-
-    if (use_qpsk)
-        modulate_qpsk(bits, symbols);
-    else
-        modulate_bpsk(bits, symbols);
-
-    if (symbols.empty())
+    size_t gap = (size_t)std::max(4, gap_symbols) * (size_t)sps;
+    std::vector<int16_t> out;
+    for (const auto &ch : chunks)
     {
-        msg_len_out = 0;
-        return std::vector<int16_t>(2 * sps, 0);
+        out.insert(out.end(), ch.begin(), ch.end());
+        out.insert(out.end(), 2 * gap, 0);
     }
-
-    std::vector<Complex> up;
-    upsample(symbols, sps, up);
-
-    std::vector<double> h(sps, 1.0);
-    std::vector<Complex> y;
-    convolve(up, h, y);
-
-    msg_len_out = y.size();
-    size_t gap = (size_t)gap_symbols * sps;
-    size_t total_samples = y.size() + gap;
-
-    std::vector<int16_t> signal_out(2 * total_samples, 0);
-    for (size_t i = 0; i < y.size(); i++)
-    {
-        signal_out[2 * i]     = (int16_t)(amplitude * y[i].real());
-        signal_out[2 * i + 1] = (int16_t)(amplitude * y[i].imag());
-    }
-    return signal_out;
+    msg_len_out = out.size() / 2;
+    return out;
 }
 
 std::vector<int16_t> build_tx_from_file(PacketType type,
@@ -866,14 +1279,15 @@ std::vector<int16_t> build_tx_from_file(PacketType type,
                                         int preamble_mode,
                                         size_t &msg_len_out)
 {
-    std::ifstream ifs(file_path, std::ios::binary);
+    std::string expanded = expand_user_path(file_path);
+    std::ifstream ifs(expanded, std::ios::binary);
     if (!ifs)
     {
         msg_len_out = 0;
         return std::vector<int16_t>(2 * sps, 0);
     }
     std::vector<uint8_t> data((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-    return build_tx_packet(type, file_path, data, use_qpsk, sps, gap_symbols, amplitude, preamble_mode, msg_len_out);
+    return build_tx_packet(type, expanded, data, use_qpsk, sps, gap_symbols, amplitude, preamble_mode, msg_len_out);
 }
 
 std::vector<int16_t> build_tx_signal(const std::string &msg,
@@ -892,6 +1306,7 @@ void reset_rx_decoder(SharedState &state)
 {
     state.rx_sym_buf.clear();
     state.rx_mf_tail.clear();
+    state.rx_prev_window.clear();
     state.rx_sample_pos = 0;
 }
 
@@ -919,15 +1334,17 @@ void process_symbol_sync(SharedState &state,
                          const int16_t *rx_buffer,
                          size_t num_samples,
                          int sps,
-                         bool replace_constellation)
+                         bool replace_constellation,
+                         bool update_plots)
 {
     if (num_samples == 0 || sps < 2)
         return;
 
-    // 1. Входной комплексный буфер + оценка пика
+    // 1. Входной комплексный буфер + оценка пика + удаление аппаратной постоянной составляющей (Zero-IF DC offset)
     std::vector<Complex> rx(num_samples);
     int local_peak = 0;
     Complex rot(0.0, 0.0);
+    Complex dc_acc(0.0, 0.0);
 
     for (size_t i = 0; i < num_samples; i++)
     {
@@ -936,6 +1353,13 @@ void process_symbol_sync(SharedState &state,
         if (std::abs((int)vi) > local_peak) local_peak = std::abs((int)vi);
         if (std::abs((int)vq) > local_peak) local_peak = std::abs((int)vq);
         rx[i] = Complex((double)vi, (double)vq);
+        dc_acc += rx[i];
+    }
+
+    Complex dc_mean = dc_acc / (double)num_samples;
+    for (size_t i = 0; i < num_samples; i++)
+    {
+        rx[i] -= dc_mean;
         if (i > 0)
             rot += rx[i] * std::conj(rx[i - 1]);
     }
@@ -1001,19 +1425,13 @@ void process_symbol_sync(SharedState &state,
         state.rx_sym_buf.size() <= 100)
         best_phase = find_best_strobe_phase(state, s_curve, sps, num_symbols);
 
-    // 5. Прореживание, декодирование End2end-пакетов и обновление графиков
-    std::vector<Complex> decimated_syms;
-    size_t target_phase = (size_t)(best_phase % sps);
-    for (size_t i = 0; i < num_samples; i++)
+    // 5. Самосинхронизирующееся почанковое декодирование End2end по скользящему окну
+    decode_chunks_from_window(state, rx, sps, state.use_qpsk.load());
+
+    if (update_plots)
     {
-        if (((state.rx_sample_pos + i) % (size_t)sps) == target_phase)
-            decimated_syms.push_back(filt[i]);
+        update_constellation_and_plots(state, filt_i, filt_q, phases, s_curve,
+                                       has_cfo_est, cfo_est_hz,
+                                       sps, best_phase, replace_constellation);
     }
-    state.rx_sample_pos += num_samples;
-
-    decode_rx_packets(state, decimated_syms, state.use_qpsk.load());
-
-    update_constellation_and_plots(state, filt_i, filt_q, phases, s_curve,
-                                   has_cfo_est, cfo_est_hz,
-                                   sps, best_phase, replace_constellation);
 }
